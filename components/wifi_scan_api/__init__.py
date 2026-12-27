@@ -8,6 +8,7 @@ CODEOWNERS = ["@kai"]
 DEPENDENCIES = ["wifi", "web_server", "esp32_ble_tracker"]
 
 CONF_WIFI_SCAN_API_ID = "wifi_scan_api_id"
+CONF_KNOWN_DEVICES = "known_devices"
 
 wifi_scan_api_ns = cg.esphome_ns.namespace("wifi_scan_api")
 WiFiScanApiComponent = wifi_scan_api_ns.class_("WiFiScanApiComponent", cg.Component)
@@ -17,6 +18,9 @@ CONFIG_SCHEMA = cv.Schema(
         # Eigenständige Komponente: die Instanz wird von uns selbst erzeugt
         # (to_code), nicht von einer anderen Komponente bereitgestellt.
         cv.GenerateID(CONF_WIFI_SCAN_API_ID): cv.declare_id(WiFiScanApiComponent),
+        # MACs, die als "anwesend" gemeldet werden (/presence); rotationsscheue
+        # Geräte brauchen dazu ihre feste oder zeitweilige MAC.
+        cv.Optional(CONF_KNOWN_DEVICES, default=[]): cv.ensure_list(cv.mac_address),
     }
 ).extend(ble_device_base.BLE_DEVICE_SCHEMA)
 
@@ -35,6 +39,10 @@ async def to_code(config):
 
     var = cg.new_Pvariable(config[CONF_WIFI_SCAN_API_ID])
     await cg.register_component(var, config)
+
+    # bekannte Geräte (Presence) — as_hex ist ein 0x…-Literal für uint64
+    for mac in config[CONF_KNOWN_DEVICES]:
+        cg.add(var.add_known_mac(mac.as_hex))
 
     # BLE: als gelauschter Werbung-Listener am konfigurierten Tracker anmelden
     # (ble_device_base übernimmt Hub-Bindung und Listener-Slot-Zähler)

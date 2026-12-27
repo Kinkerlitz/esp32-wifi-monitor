@@ -1,6 +1,27 @@
-# Übergabe — ESP32 WiFi Monitor (Watch_others), 27.12.2026 ~20:35
+# Übergabe — ESP32 WiFi Monitor (Watch_others), 27.12.2026 ~21:20
 
-## `/status` + Workflow (neu, gemessen 20:33)
+## BLE-Ausbau: Roh-Advertising, Präsenz, Sensor-Decode (gemessen 21:18)
+- **`/ble` pro Gerät erweitert:** `kind` (bthome/xiaomi/ruuvi/victron/
+  apple/google/samsung/govee), `company` (Manufacturer-CI-IDs), `svcs`
+  (16-bit-Service-UUIDs), `xpid` (Xiaomi-Produkt-ID), `known`, und entschlüsselte
+  `temp/hum/batt/mv` (Sentinel: fehlt). Framing aus den ESPHome-Quellen
+  (`bthome_ble.cpp`: adv_info-Bits Verschlüsselt/MAC/Version, 0x2-Objekte;
+  `xiaomi_ble.cpp`: 0x40-Datenflag, Offset 11/12, Typen 0x1004/06/0A/0D).
+  Bewusst NICHT dekodiert: Govee — Skalen nicht sicher belegt, nur Kennung.
+- **`/presence` neu:** `known_devices:` (MAC-Liste, max 8) in der YAML →
+  `{configured, devices:[{address,name,present,rssi,age_s}]}`. Bewiesen war es
+  live mit einer im Scan gesehenen Nachbar-MAC (`present:true, rssi:-78`); im
+  Repo steht nur das kommentierte Beispiel — **eigene Geräte eintragen** und
+  neu flashen (auf dem Board läuft bis dahin die Platzhalter-Fassung).
+- **Rohmitschnitt im Log:** neue Sichtung → `BLE neu: <mac> <name> <rssi> art=n`
+  (uart_ble3.log, 30+ Zeilen im ersten Fenster).
+- Seite: BLE-Tabelle mit Spalte „Art & Werte" (Badges + T/H/B/W), Abschnitt
+  „Bekannte Geräte" (Präsenz-Tabelle, nur bei konfigurierter Liste).
+- Gemessen: fünf Endpunkte → 200; Apple-/Samsung-Kennungen und CI-IDs real;
+  **kein BTHome/Xiaomi/Ruuvi/Victron-Sensor in Reichweite** — deren Decoder
+  sind code-getestet gegen die ESPHome-Quelle, aber nicht am Live-Funk belegt.
+
+## `/status` + Workflow (gemessen 20:33)
 - **`GET /status`** (Handle in `wifi_scan_api.cpp`): `uptime_s` (millis),
   `free_heap`/`min_heap` (`esp_get_free_heap_size`,
   `esp_get_minimum_free_heap_size`), `config_hash` (`App.get_config_hash()`),
@@ -62,9 +83,9 @@
   2,4-GHz-Radio), klassisches Bluetooth-Inquiry/BR-EDR-Gerätesuche (nur
   BLE-Werbung), Ethernet (kein PHY auf esp32dev), Zigbee/Thread/LoRa (kein
   Radio). BLE-Werbung ist die einzige zuschaltbare Funkstrecke — gebaut.
-- **Noch nicht gebaut, aber möglich:** JSON-Endpunkt `/log` (Rohe Log-
-  Zeilen über den bereits angeforderten Log-Listener-Slot). Nur angefasst,
-  wenn Kai es will. (`/status` ist inzwischen gebaut, siehe oben.)
+- **Noch nicht gebaut, aber möglich:** `/history` (Zeitreihe pro MAC, damit
+  der RSSI-Verlauf über den 2-min-Ring hinaus hält) — Kai wählte ihn diesmal
+  nicht. Verschlüsselte BTHome/Ruuvi-Frames brauchen Bindkey je Gerät.
 
 ## Messwerkzeuge (im Repo)
 - UART-Capture: `.venv/bin/python` + pyserial, Port `/dev/cu.usbserial-01910418`,

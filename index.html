@@ -99,6 +99,15 @@
       text-align: center;
       padding: 40px;
     }
+    .kind-badge {
+      background: #0f3460;
+      color: #00d9ff;
+      padding: 1px 8px;
+      border-radius: 10px;
+      font-size: .85em;
+      text-transform: lowercase;
+    }
+    .kind-known { color: #4ade80; }
   </style>
 </head>
 <body>
@@ -152,14 +161,31 @@
             <th>Name</th>
             <th>MAC</th>
             <th>RSSI</th>
+            <th>Art &amp; Werte</th>
             <th>Letzte Werbung</th>
           </tr>
         </thead>
         <tbody id="bleBody">
           <tr>
-            <td colspan="4" class="empty">Noch keine BLE-Werbung gesehen</td>
+            <td colspan="5" class="empty">Noch keine BLE-Werbung gesehen</td>
           </tr>
         </tbody>
+      </table>
+    </div>
+
+    <div class="table-container" id="presenceWrap" style="display:none;">
+      <h2 style="color:#00d9ff;font-size:1.2em;margin-bottom:10px;">🎯 Bekannte Geräte (Präsenz)</h2>
+      <table id="presenceTable">
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th>MAC</th>
+            <th>Anwesend</th>
+            <th>RSSI</th>
+            <th>Zuletzt</th>
+          </tr>
+        </thead>
+        <tbody id="presenceBody"></tbody>
       </table>
     </div>
   </div>
@@ -201,6 +227,7 @@
           `<div class="error">Fehler: ${error.message}</div>`;
       }
       fetchBle();
+      fetchPresence();
       fetchSys();
     }
 
@@ -251,7 +278,7 @@
       document.getElementById('bleCount').textContent = devices.length;
       tbody.innerHTML = '';
       if (devices.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="4" class="empty">Noch keine BLE-Werbung gesehen</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="5" class="empty">Noch keine BLE-Werbung gesehen</td></tr>';
         return;
       }
       // neueste Sichtung zuerst
@@ -260,14 +287,55 @@
         const row = document.createElement('tr');
         const rssiClass = d.rssi > -60 ? 'rssi-good' : (d.rssi > -75 ? 'rssi-ok' : 'rssi-weak');
         const name = d.name ? escapeHtml(d.name) : '<span style="color:#888">(kein Name)</span>';
+
+        // Art & Werte-Spalte
+        let bits = [];
+        if (d.kind) bits.push(`<span class="kind-badge">${d.kind}</span>`);
+        if (d.known) bits.push('<span class="kind-known">🎯</span>');
+        if (d.temp !== undefined) bits.push(`🌡 ${d.temp}&nbsp;°C`);
+        if (d.hum !== undefined) bits.push(`💧 ${d.hum}&nbsp;%`);
+        if (d.batt !== undefined) bits.push(`🔋 ${d.batt}&nbsp;%`);
+        if (d.mv !== undefined) bits.push(`${(d.mv/1000).toFixed(2)}&nbsp;V`);
+        if (d.xpid !== undefined) bits.push(`<span style="color:#888">pid ${d.xpid}</span>`);
+        const extra = [];
+        if (d.company && d.company.length) extra.push('hersteller ' + d.company.join(','));
+        if (d.svcs && d.svcs.length) extra.push('dienste ' + d.svcs.join(','));
+        const artHtml = (bits.length ? bits.join(' · ') : '<span style="color:#888">—</span>') +
+          (extra.length ? `<div style="color:#888;font-size:.85em">${extra.join(' · ')}</div>` : '');
+
         row.innerHTML = `
           <td><strong>${name}</strong></td>
           <td>${d.address}</td>
           <td class="${rssiClass}">${d.rssi} dBm</td>
+          <td>${artHtml}</td>
           <td>vor ${d.age_s}s</td>
         `;
         tbody.appendChild(row);
       });
+    }
+
+    async function fetchPresence() {
+      try {
+        const r = await fetch('/presence');
+        const d = await r.json();
+        const wrap = document.getElementById('presenceWrap');
+        if (!d.configured) { wrap.style.display = 'none'; return; }
+        wrap.style.display = '';
+        const tbody = document.getElementById('presenceBody');
+        tbody.innerHTML = '';
+        d.devices.forEach(x => {
+          const row = document.createElement('tr');
+          const nm = x.name ? escapeHtml(x.name) : '(kein Name)';
+          row.innerHTML = `
+            <td><strong>${nm}</strong></td>
+            <td>${x.address}</td>
+            <td class="${x.present ? 'rssi-good' : 'rssi-weak'}">${x.present ? 'Ja' : 'Nein'}</td>
+            <td>${x.present ? x.rssi + ' dBm' : '—'}</td>
+            <td>${x.present ? 'vor ' + x.age_s + 's' : '—'}</td>
+          `;
+          tbody.appendChild(row);
+        });
+      } catch (e) { /* Präsenz optional */ }
     }
 
     function renderNetworks(scans) {

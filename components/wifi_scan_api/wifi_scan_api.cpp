@@ -93,15 +93,92 @@ void WiFiScanApiComponent::handle_index_(AsyncWebServerRequest *request) {
 bool WiFiScanApiComponent::parse_device(const ble_device_base::ESPBTDevice &device) {
   char addr_buf[MAC_ADDRESS_PRETTY_BUFFER_SIZE];
   device.address_str_to(addr_buf);
+  const uint64_t addr64 = device.address_uint64();
   const uint32_t now = millis();
   auto name = device.get_name();
   size_t n = name.length();
   if (n > sizeof(this->ble_ring_[0].name))
     n = sizeof(this->ble_ring_[0].name);
 
+  // Frame einmal entschlüsseln (Sentinels vorab)
+  BleSeen fresh{};
+  fresh.temp_x100 = 0x7FFF;
+  fresh.hum_x100 = 0xFFFF;
+  fresh.batt = 0xFF;
+  fresh.mv = 0xFFFF;
+
+  // Hersteller-CI-IDs (0xFF-AD, uuid = uint16 company) + Decoder
+  for (const auto &md : device.get_manufacturer_datas()) {
+    if (md.uuid.type() == ble_device_base::ESPBTUUID::Type::UUID16) {
+      const uint16_t ci = md.uuid.uuid16();
+      if (fresh.n_company < 3)
+        fresh.company[fresh.n_company++] = ci;
+      switch (ci) {
+        case 0x004C:
+          if (fresh.kind == 0)
+            fresh.kind = 5;  // Apple
+          break;
+        case 0x0075:
+          if (fresh.kind == 0)
+            fresh.kind = 7;  // Samsung
+          break;
+        case 0x0499:
+          fresh.kind = 3;
+          decode_ruuvi_(fresh, md.data);  // nur RAWv5, sonst bleibt es bei der Kennung
+          break;
+        case 0x02E5:
+          fresh.kind = 4;
+          decode_victron_(fresh, md.data);
+          break;
+        case 0x8801:
+          if (fresh.kind == 0)
+            fresh.kind = 8;  // Govee — nur Kennung, Skalen nicht sicher belegt
+          break;
+        default:
+          break;
+      }
+    }
+  }
+
+  // beworbene Service-UUIDs (16-bit)
+  for (const auto &u : device.get_service_uuids()) {
+    if (u.type() == ble_device_base::ESPBTUUID::Type::UUID16 && fresh.n_svc < 4)
+      fresh.svc[fresh.n_svc++] = u.uuid16();
+  }
+
+  // Service Data: BTHome (0xFCD2), Xiaomi (0xFE95), Google FastPair (0xFE2C)
+  for (const auto &sd : device.get_service_datas()) {
+    if (sd.uuid.type() != ble_device_base::ESPBTUUID::Type::UUID16)
+      continue;
+    switch (sd.uuid.uuid16()) {
+      case 0xFCD2:
+        fresh.kind = 1;
+        decode_bthome_(fresh, sd.data);
+        break;
+      case 0xFE95:
+        fresh.kind = 2;
+        decode_xiaomi_(fresh, sd.data);
+        break;
+      case 0xFE2C:
+        if (fresh.kind == 0)
+          fresh.kind = 6;  // Google FastPair
+        break;
+      default:
+        break;
+    }
+  }
+
+  // known-Abgleich (uint64-Wert == MAC in Druckreihenfolge)
+  for (size_t i = 0; i < this->n_known_; i++) {
+    if (this->known_macs_[i] == addr64) {
+      fresh.known = true;
+      break;
+    }
+  }
+
   // existente Sichtung aktualisieren
   for (size_t i = 0; i < this->ble_ring_len_; i++) {
-    if (strcmp(this->ble_ring_[i].addr, addr_buf) == 0) {
+    if (this->ble_ring_[i].addr64 == addr64) {
       auto &e = this->ble_ring_[i];
       e.rssi = device.get_rssi();
       e.last_seen_ms = now;
@@ -109,6 +186,19 @@ bool WiFiScanApiComponent::parse_device(const ble_device_base::ESPBTDevice &devi
         name.copy(e.name, n);
         e.name_len = n;
       }
+      if (fresh.kind != 0)
+        e.kind = fresh.kind;
+      e.n_company = fresh.n_company;
+      memcpy(e.company, fresh.company, sizeof(e.company));
+      e.n_svc = fresh.n_svc;
+      memcpy(e.svc, fresh.svc, sizeof(e.svc));
+      if (fresh.xpid != 0)
+        e.xpid = fresh.xpid;
+      e.temp_x100 = fresh.temp_x100;
+      e.hum_x100 = fresh.hum_x100;
+      e.batt = fresh.batt;
+      e.mv = fresh.mv;
+      e.known = e.known || fresh.known;
       return true;
     }
   }
@@ -125,13 +215,151 @@ bool WiFiScanApiComponent::parse_device(const ble_device_base::ESPBTDevice &devi
     }
   }
   auto &e = this->ble_ring_[slot];
+  e = fresh;
   memcpy(e.addr, addr_buf, sizeof(e.addr));
+  e.addr64 = addr64;
   e.rssi = device.get_rssi();
   e.last_seen_ms = now;
   e.name_len = n;
   if (n > 0)
     name.copy(e.name, n);
+  // Rohmitschnitt: neue Sichtung im Log (Adresse, Name, Signal, Art)
+  ESP_LOGI(TAG, "BLE neu: %s '%s' %d dBm art=%u", addr_buf, n ? e.name : "-", e.rssi, (unsigned) e.kind);
   return true;
+}
+
+// BTHome v2 (Service Data 0xFCD2): Framing wie bthome_ble.cpp — d[0]=adv_info
+// (bit0 verschlüsselt, bit1 MAC, Version = bits5..7 == 2), dann Objekte
+// [typ][wert]. Gelauscht wird nur die sicher belegte Teilmenge.
+void WiFiScanApiComponent::decode_bthome_(BleSeen &e, const std::vector<uint8_t> &d) {
+  if (d.size() < 2)
+    return;
+  const uint8_t adv = d[0];
+  if (adv & 0x01)
+    return;  // verschlüsselt — ohne Bindkey nicht lesbar
+  if (((adv >> 5) & 0x07) != 0x02)
+    return;  // nur v2
+  size_t off = 1;
+  if (adv & 0x02)
+    off += 6;  // mitgelieferte MAC überspringen
+  while (off < d.size()) {
+    const uint8_t t = d[off++];
+    size_t len = 0;
+    switch (t) {
+      case 0x00:
+      case 0x01:
+      case 0x2E:
+      case 0x57:
+        len = 1;
+        break;
+      case 0x02:
+      case 0x03:
+      case 0x0C:
+      case 0x45:
+        len = 2;
+        break;
+      default:
+        return;  // unbekanntes Objekt: Schleife abbrechen (wie im Original)
+    }
+    if (off + len > d.size())
+      return;
+    const uint8_t *v = &d[off];
+    off += len;
+    switch (t) {
+      case 0x01:  // Batterie %
+        e.batt = v[0];
+        break;
+      case 0x02:  // Temperatur 0,01 °C, s16 LE
+        e.temp_x100 = (int16_t) ((uint16_t) v[0] | ((uint16_t) v[1] << 8));
+        break;
+      case 0x03:  // Feuchte 0,01 %, u16 LE
+        e.hum_x100 = (uint16_t) v[0] | ((uint16_t) v[1] << 8);
+        break;
+      case 0x2E:  // Feuchte u8 %
+        e.hum_x100 = (uint16_t) v[0] * 100u;
+        break;
+      case 0x45:  // Temperatur 0,1 °C, s16 LE
+        e.temp_x100 = (int16_t) ((int16_t) ((uint16_t) v[0] | ((uint16_t) v[1] << 8))) * 10;
+        break;
+      case 0x57:  // Temperatur s8 °C
+        e.temp_x100 = (int16_t) (int8_t) v[0] * 100;
+        break;
+      case 0x0C:  // Batterie-/Quellspannung mV, u16 LE
+        e.mv = (uint16_t) v[0] | ((uint16_t) v[1] << 8);
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+// Xiaomi (Service Data 0xFE95): d[0]-Bits — 0x40 Datenflag nötig, 0x08
+// verschlüsselt (übersprungen), 0x20 -> Objektstart 12 statt 11; pid =
+// d[2..3] little-endian; Objekte [typ_lo][typ_hi][len][wert]; Teiler wie
+// xiaomi_ble.cpp (0x1004 /10, 0x1006 /10, 0x100A, 0x100D).
+void WiFiScanApiComponent::decode_xiaomi_(BleSeen &e, const std::vector<uint8_t> &d) {
+  if (d.size() < 5 || !(d[0] & 0x40) || (d[0] & 0x08))
+    return;
+  size_t off = (d[0] & 0x20) ? 12 : 11;
+  e.xpid = (uint16_t) d[3] | ((uint16_t) d[2] << 8);
+  while (off + 3 <= d.size()) {
+    const uint16_t vt = (uint16_t) d[off] | ((uint16_t) d[off + 1] << 8);
+    const uint8_t len = d[off + 2];
+    off += 3;
+    if (len < 1 || len > 4 || off + len > d.size())
+      return;
+    const uint8_t *v = &d[off];
+    off += len;
+    switch (vt) {
+      case 0x1004:  // Temperatur s16 LE /10 °C
+        if (len == 2)
+          e.temp_x100 = (int16_t) ((int16_t) ((uint16_t) v[0] | ((uint16_t) v[1] << 8))) * 10;
+        break;
+      case 0x1006:  // Feuchte u16 LE /10 %
+        if (len == 2)
+          e.hum_x100 = (uint16_t) ((uint16_t) v[0] | ((uint16_t) v[1] << 8)) * 10;
+        break;
+      case 0x100A:  // Batterie u8 %
+        if (len == 1)
+          e.batt = v[0];
+        break;
+      case 0x100D:  // Temp s16 /10 + Hum u16 /10
+        if (len == 4) {
+          e.temp_x100 = (int16_t) ((int16_t) ((uint16_t) v[0] | ((uint16_t) v[1] << 8))) * 10;
+          e.hum_x100 = (uint16_t) ((uint16_t) v[2] | ((uint16_t) v[3] << 8)) * 10;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+// Ruuvi RAWv5 (Manufacturer 0x0499, Byte 0 = 5): T s16 BE 0,01 °C
+// (0x8000 = fehlt), H u16 BE 0,005 % (0xFFFF = fehlt),
+// Spannung = 1500 mV + (u16 BE [15..16] >> 5) mV.
+void WiFiScanApiComponent::decode_ruuvi_(BleSeen &e, const std::vector<uint8_t> &d) {
+  if (d.size() < 17 || d[0] != 0x05)
+    return;
+  const int16_t t = (int16_t) ((uint16_t) d[1] << 8 | d[2]);
+  if (t != (int16_t) 0x8000)
+    e.temp_x100 = t;
+  const uint16_t h = (uint16_t) d[3] << 8 | d[4];
+  if (h != 0xFFFF)
+    e.hum_x100 = h / 2;  // 0,005 % → 0,01 %-Schritte
+  const uint16_t volt = (uint16_t) d[15] << 8 | d[16];
+  e.mv = 1500 + (volt >> 5);
+}
+
+// Victron (Manufacturer 0x02E5, Payload 0x0C): Batterie % u24 BE, DC1 mV u16 LE.
+void WiFiScanApiComponent::decode_victron_(BleSeen &e, const std::vector<uint8_t> &d) {
+  if (d.size() < 4 || d[0] != 0x0C)
+    return;
+  const uint32_t bat = ((uint32_t) d[1] << 16) | ((uint32_t) d[2] << 8) | d[3];
+  if (bat <= 100)
+    e.batt = (uint8_t) bat;
+  if (d.size() >= 6)
+    e.mv = (uint16_t) d[4] | ((uint16_t) d[5] << 8);
 }
 
 void WiFiScanApiComponent::handle_ble_(AsyncWebServerRequest *request) {
@@ -140,6 +368,9 @@ void WiFiScanApiComponent::handle_ble_(AsyncWebServerRequest *request) {
   const bool ble_enabled = this->hub_ != nullptr;
   const bool tracker_running = ble_enabled && this->hub_->scan_running();
   const uint32_t now = millis();
+
+  static const char *const KINDS[] = {"",      "bthome", "xiaomi", "ruuvi",   "victron",
+                                      "apple", "google", "samsung", "govee"};
 
   AsyncResponseStream *stream = request->beginResponseStream(ESPHOME_F("application/json"));
   stream->addHeader(ESPHOME_F("cache-control"), ESPHOME_F("no-cache, no-store, must-revalidate"));
@@ -160,8 +391,77 @@ void WiFiScanApiComponent::handle_ble_(AsyncWebServerRequest *request) {
       stream->print(ESPHOME_F(","));
     }
     first = false;
-    stream->printf(R"({"address":"%s","name":"%s","rssi":%d,"age_s":%u})", entry.addr, escaped_name,
-                   entry.rssi, (unsigned) ((now - entry.last_seen_ms) / 1000));
+    stream->printf(R"({"address":"%s","name":"%s","rssi":%d,"age_s":%u,"kind":"%s","known":%s)", entry.addr,
+                   escaped_name, entry.rssi, (unsigned) ((now - entry.last_seen_ms) / 1000),
+                   KINDS[entry.kind <= 8 ? entry.kind : 0], entry.known ? "true" : "false");
+    if (entry.n_company != 0) {
+      stream->print(ESPHOME_F(",\"company\":["));
+      for (uint8_t c = 0; c < entry.n_company; c++)
+        stream->printf("%s\"0x%04x\"", c ? "," : "", entry.company[c]);
+      stream->print(ESPHOME_F("]"));
+    }
+    if (entry.n_svc != 0) {
+      stream->print(ESPHOME_F(",\"svcs\":["));
+      for (uint8_t s = 0; s < entry.n_svc; s++)
+        stream->printf("%s\"0x%04x\"", s ? "," : "", entry.svc[s]);
+      stream->print(ESPHOME_F("]"));
+    }
+    if (entry.xpid != 0)
+      stream->printf(",\"xpid\":\"0x%04x\"", entry.xpid);
+    if (entry.temp_x100 != (int16_t) 0x7FFF) {
+      // negatives Vorzeichen manuell (Ganzzahldivision rundet zur Null)
+      if (entry.temp_x100 < 0)
+        stream->printf(",\"temp\":-%u.%02u", (unsigned) (-entry.temp_x100 / 100),
+                       (unsigned) (-entry.temp_x100 % 100));
+      else
+        stream->printf(",\"temp\":%u.%02u", (unsigned) (entry.temp_x100 / 100),
+                       (unsigned) (entry.temp_x100 % 100));
+    }
+    if (entry.hum_x100 != (uint16_t) 0xFFFF)
+      stream->printf(",\"hum\":%u.%02u", (unsigned) (entry.hum_x100 / 100), (unsigned) entry.hum_x100 % 100);
+    if (entry.batt != 0xFF)
+      stream->printf(",\"batt\":%u", (unsigned) entry.batt);
+    if (entry.mv != (uint16_t) 0xFFFF)
+      stream->printf(",\"mv\":%u", (unsigned) entry.mv);
+    stream->print(ESPHOME_F("}"));
+  }
+
+  stream->print(ESPHOME_F("]}"));
+  request->send(stream);
+}
+
+void WiFiScanApiComponent::handle_presence_(AsyncWebServerRequest *request) {
+  ESP_LOGD(TAG, "Presence endpoint called");
+  const uint32_t now = millis();
+
+  AsyncResponseStream *stream = request->beginResponseStream(ESPHOME_F("application/json"));
+  stream->addHeader(ESPHOME_F("cache-control"), ESPHOME_F("no-cache, no-store, must-revalidate"));
+  stream->printf(R"({"configured":%u,"devices":[)", (unsigned) this->n_known_);
+
+  for (size_t k = 0; k < this->n_known_; k++) {
+    char addr_buf[MAC_ADDRESS_PRETTY_BUFFER_SIZE];
+    // uint64 in Druckreihenfolge → von oben nach unten extrahieren
+    uint8_t raw[6];
+    for (int b = 0; b < 6; b++)
+      raw[b] = (uint8_t) ((this->known_macs_[k] >> ((5 - b) * 8)) & 0xFF);
+    format_mac_addr_upper(raw, addr_buf);
+
+    bool present = false;
+    int32_t rssi = 0;
+    uint32_t age_s = 0;
+    char name[33] = {0};
+    for (size_t i = 0; i < this->ble_ring_len_; i++) {
+      const auto &e = this->ble_ring_[i];
+      if (e.addr64 == this->known_macs_[k] && now - e.last_seen_ms <= BLE_STALE_MS) {
+        present = true;
+        rssi = e.rssi;
+        age_s = (now - e.last_seen_ms) / 1000;
+        memcpy(name, e.name, e.name_len);
+        break;
+      }
+    }
+    stream->printf(R"(%s{"address":"%s","name":"%s","present":%s,"rssi":%d,"age_s":%u})", k ? "," : "", addr_buf,
+                   name, present ? "true" : "false", (int) rssi, (unsigned) age_s);
   }
 
   stream->print(ESPHOME_F("]}"));

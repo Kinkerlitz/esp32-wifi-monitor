@@ -37,3 +37,7 @@ esp32_ble_tracker:
 # Our WiFi scan API component
 wifi_scan_api:
   id: my_wifi_scan_api
+  # MACs für /presence (Anwesenheit), max 8 — Beispiel: eigene Geräte eintragen.
+  # known_devices:
+  #   - "AA:BB:CC:DD:EE:FF"
+  known_devices: []

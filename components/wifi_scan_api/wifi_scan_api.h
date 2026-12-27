@@ -9,6 +9,7 @@
 #include "esphome/components/web_server_base/web_server_base.h"
 #include "esphome/components/wifi/wifi_component.h"
 #include <esp_wifi.h>
+#include <vector>
 
 namespace esphome::wifi_scan_api {
 
@@ -55,8 +56,8 @@ class WiFiScanApiComponent : public Component, public AsyncWebHandler, public bl
   bool canHandle(AsyncWebServerRequest *request) const override {
     char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
     StringRef url = request->url_to(url_buf);
-    return url == ESPHOME_F("/scan") || url == ESPHOME_F("/ble") || url == ESPHOME_F("/status") ||
-           url == ESPHOME_F("/");
+    return url == ESPHOME_F("/scan") || url == ESPHOME_F("/ble") || url == ESPHOME_F("/presence") ||
+           url == ESPHOME_F("/status") || url == ESPHOME_F("/");
   }
 
   void handleRequest(AsyncWebServerRequest *request) override {
@@ -67,6 +68,8 @@ class WiFiScanApiComponent : public Component, public AsyncWebHandler, public bl
       this->handle_scan_(request);
     } else if (url == ESPHOME_F("/ble")) {
       this->handle_ble_(request);
+    } else if (url == ESPHOME_F("/presence")) {
+      this->handle_presence_(request);
     } else if (url == ESPHOME_F("/status")) {
       this->handle_status_(request);
     } else if (url == ESPHOME_F("/")) {
@@ -77,6 +80,13 @@ class WiFiScanApiComponent : public Component, public AsyncWebHandler, public bl
   // Liefert true: alle Werbung passiert ungefiltert, der Ring wird gefüllt.
   bool parse_device(const ble_device_base::ESPBTDevice &device) override;
 
+  // Bekannte Geräte (Presence) — MACs als uint64 wie address_uint64(),
+  // gesetzt von __init__.py aus known_devices: in der YAML.
+  void add_known_mac(uint64_t mac) {
+    if (this->n_known_ < KNOWN_MAX)
+      this->known_macs_[this->n_known_++] = mac;
+  }
+
   // Hub wird von __init__.py gesetzt (cg.add(var.set_hub(...))), damit
   // /ble den Scan-Zustand melden kann, ohne esp32-blutig zu sein.
   void set_hub(ble_device_base::BLEHub *hub) { this->hub_ = hub; }
@@ -86,6 +96,7 @@ class WiFiScanApiComponent : public Component, public AsyncWebHandler, public bl
   void handle_index_(AsyncWebServerRequest *request);
   void handle_ble_(AsyncWebServerRequest *request);
   void handle_status_(AsyncWebServerRequest *request);
+  void handle_presence_(AsyncWebServerRequest *request);
 
   ble_device_base::BLEHub *hub_{nullptr};
 
@@ -94,17 +105,43 @@ class WiFiScanApiComponent : public Component, public AsyncWebHandler, public bl
   // HTTP-Handler läuft im App-Loop — gleicher Thread, kein Lock nötig.
   static const size_t BLE_RING_SIZE = 16;
   static const uint32_t BLE_STALE_MS = 120000;  // 2 min ohne Werbung -> verwerfen
+  static const size_t KNOWN_MAX = 8;            // known_devices-Grenze der YAML
   struct BleSeen {
     // Format direkt bei der Sichtung (address_str_to): address_uint64()
     // invertiert auf LE-Speicher die Byte-Reihenfolge für Roh-Casts.
     char addr[MAC_ADDRESS_PRETTY_BUFFER_SIZE];
+    uint64_t addr64;  // zum Abgleich mit known_devices (druckreihenwert)
     int32_t rssi;
     uint32_t last_seen_ms;
     uint8_t name_len;
     char name[32];
+    // Roh-Advertising-Kennung
+    uint8_t kind;           // 0 unbekannt, 1 BTHome, 2 Xiaomi, 3 Ruuvi, 4 Victron,
+                            // 5 Apple, 6 Google/FastPair, 7 Samsung, 8 Govee
+    uint8_t n_company;      // Hersteller-CI-IDs (Manufacturer Data)
+    uint16_t company[3];
+    uint8_t n_svc;          // 16-bit-Service-UUIDs aus den AD-Listen
+    uint16_t svc[4];
+    uint16_t xpid;          // Xiaomi Product-ID (sonst 0)
+    // entschlüsselte Sensorwerte, Sentinel = nicht vorhanden
+    int16_t temp_x100;      // 0x7FFF
+    uint16_t hum_x100;      // 0xFFFF
+    uint8_t batt;           // 0xFF
+    uint16_t mv;            // Batterie-/Gleichspannung in mV, 0xFFFF
+    bool known;
   };
   BleSeen ble_ring_[BLE_RING_SIZE]{};
   size_t ble_ring_len_{0};
+  uint64_t known_macs_[KNOWN_MAX]{};
+  size_t n_known_{0};
+
+  // Decodierer (Service Data / Manufacturer Data), Framing aus den
+  // ESPHome-Quellen bthome_ble.cpp / xiaomi_ble.cpp; Govee/Samsung/Apple nur
+  // Klassifikation (Skalen nicht sicher belegt) — daher kein decode_govee_.
+  static void decode_bthome_(BleSeen &e, const std::vector<uint8_t> &d);
+  static void decode_xiaomi_(BleSeen &e, const std::vector<uint8_t> &d);
+  static void decode_ruuvi_(BleSeen &e, const std::vector<uint8_t> &d);
+  static void decode_victron_(BleSeen &e, const std::vector<uint8_t> &d);
 };
 
 }  // namespace esphome::wifi_scan_api

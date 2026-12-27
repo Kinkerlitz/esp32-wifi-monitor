@@ -1,11 +1,11 @@
 export const meta = {
   name: 'flash-verify',
   description: 'ESP32-Monitor: Config bauen, aufs Board flashen und alle HTTP-Endpunkte prüfen',
-  whenToUse: 'Nach Änderungen an esphome.yaml oder components/wifi_scan_api: bauen → flashen → /, /scan, /ble, /status gegenprüfen',
+  whenToUse: 'Nach Änderungen an esphome.yaml oder components/wifi_scan_api: bauen → flashen → /, /scan, /ble, /status, /presence gegenprüfen',
   phases: [
     { title: 'Bauen', detail: 'esphome compile, Fehler aus dem Log melden' },
     { title: 'Flashen', detail: 'esphome upload über den seriellen Port, Hash prüfen' },
-    { title: 'Prüfen', detail: 'Board-IP ermitteln, HTTP-Endpunkte sondieren und JSON validieren' },
+    { title: 'Prüfen', detail: 'Board-IP ermitteln, fünf HTTP-Endpunkte sondieren und JSON validieren' },
   ],
 };
 
@@ -52,10 +52,11 @@ const verify = await agent(
   `Arbeitsverzeichnis ${ROOT}. Ein geflashtes ESP32 (ESPHome, Web-Server Port 80) braucht ~20-40 s ` +
     `zum Booten. Board-IP ermitteln: erst${knownIp ? ` die übergebene ${knownIp} versuchen, sonst` : ''}` +
     ` curl -m 5 -s http://esp32-monitor.local/status; wenn das scheitert, in ${ROOT}/logs/uart_boot*.log ` +
-    `(neueste zuerst) nach "IP Address: 192.168." grepen. Dann vier Sonden gegen http://<ip>/ ` +
+    `(neueste zuerst) nach "IP Address: 192.168." grepen. Dann fünf Sonden gegen http://<ip>/ ` +
     `(curl -m 10): "/" erwartet HTTP 200 und "<title>ESP32 WiFi Monitor</title>"; "/scan", "/ble", ` +
-    `"/status" erwartet HTTP 200 und mit python3 json-validierbares JSON (/scan: Feld "scans" Liste, ` +
-    `/ble: Feld "devices", /status: Felder uptime_s, free_heap, ip). Nichts ändern, nur messen. ` +
+    `"/status", "/presence" erwartet HTTP 200 und mit python3 json-validierbares JSON (/scan: Feld "scans" Liste, ` +
+    `/ble: Feld "devices", /status: Felder uptime_s, free_heap, ip, /presence: Feld "devices" mit "present"). ` +
+    `Nichts ändern, nur messen. ` +
     `Melde ip und pro Pfad status(code), ok und note (Bsp: "7 scans").`,
   {
     label: 'probe',
