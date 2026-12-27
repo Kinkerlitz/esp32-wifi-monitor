@@ -1,0 +1,20 @@
+esphome:
+  name: esp32-monitor
+  friendly_name: ESP32 WiFi Monitor
+
+esp32:
+  board: esp32dev
+
+logger:
+  baud_rate: 115200
+
+wifi:
+  ssid: "YOUR_WIFI_SSID"
+  password: "YOUR_WIFI_PASSWORD"
+
+  ap:
+    ssid: "ESP32-Monitor Fallback"
+    password: "fallback123"
+
+web_server:
+  port: 80

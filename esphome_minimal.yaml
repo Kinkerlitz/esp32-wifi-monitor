@@ -1,0 +1,15 @@
+esphome:
+  name: test
+  friendly_name: Test
+
+esp32:
+  board: esp32dev
+
+external_components:
+  - source:
+      type: local
+      path: components
+    refresh: always
+
+wifi_scan_api:
+  id: test_api

@@ -1,0 +1,39 @@
+esphome:
+  name: esp32-monitor
+  friendly_name: ESP32 WiFi Monitor
+
+# ESP32 board specification (moved from esphome: block)
+esp32:
+  board: esp32dev
+
+# External components (unser wifi_scan_api)
+external_components:
+  - source:
+      type: local
+      path: components
+    refresh: always
+
+# Logger für Debug-Ausgabe
+logger:
+  baud_rate: 115200
+
+# WiFi - eine Verbindung zum lokalen Netz
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  
+  # Fallback AP, falls WiFi nicht erreichbar
+  ap:
+    ssid: "ESP32-Monitor Fallback"
+    password: "fallback123"
+
+# Web-Server für HTTP-Endpunkte
+web_server:
+  port: 80
+
+# BLE-Werbung scannen (für /ble-Endpunkt und die BLE-Tabelle der Seite)
+esp32_ble_tracker:
+
+# Our WiFi scan API component
+wifi_scan_api:
+  id: my_wifi_scan_api

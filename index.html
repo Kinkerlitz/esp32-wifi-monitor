@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ESP32 WiFi Monitor</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: #1a1a2e;
+      color: #eee;
+      padding: 20px;
+      line-height: 1.6;
+    }
+    .container { max-width: 1200px; margin: 0 auto; }
+    h1 {
+      color: #00d9ff;
+      margin-bottom: 10px;
+      font-size: 1.8em;
+    }
+    .status {
+      background: #16213e;
+      padding: 15px;
+      border-radius: 8px;
+      margin-bottom: 20px;
+      border-left: 4px solid #00d9ff;
+    }
+    .status-item {
+      display: inline-block;
+      margin-right: 20px;
+      margin-bottom: 5px;
+    }
+    .status-label { color: #888; font-size: 0.9em; }
+    .status-value { color: #00d9ff; font-weight: bold; }
+    .controls {
+      margin-bottom: 20px;
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    button {
+      background: #00d9ff;
+      color: #1a1a2e;
+      border: none;
+      padding: 10px 20px;
+      border-radius: 5px;
+      cursor: pointer;
+      font-weight: bold;
+      font-size: 1em;
+    }
+    button:hover { background: #00b8d4; }
+    button:disabled { background: #555; cursor: not-allowed; }
+    .table-container {
+      background: #16213e;
+      border-radius: 8px;
+      padding: 15px;
+      margin-bottom: 20px;
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    th {
+      background: #0f3460;
+      color: #00d9ff;
+      padding: 10px;
+      text-align: left;
+      font-weight: bold;
+      position: sticky;
+      top: 0;
+    }
+    td {
+      padding: 8px 10px;
+      border-bottom: 1px solid #0f3460;
+    }
+    tr:hover { background: #0f3460; }
+    .rssi-good { color: #4ade80; }
+    .rssi-ok { color: #fbbf24; }
+    .rssi-weak { color: #f87171; }
+    .auth-yes { color: #4ade80; }
+    .auth-no { color: #f87171; }
+    .hidden-yes { color: #fbbf24; }
+    .hidden-no { color: #888; }
+    .error {
+      background: #7f1d1d;
+      color: #fecaca;
+      padding: 15px;
+      border-radius: 8px;
+      margin-bottom: 20px;
+    }
+    .loading {
+      color: #888;
+      font-style: italic;
+    }
+    .empty {
+      color: #888;
+      text-align: center;
+      padding: 40px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>🔍 ESP32 WiFi Monitor</h1>
+    
+    <div class="status" id="status">
+      <div class="loading">Status wird geladen...</div>
+    </div>
+
+    <div class="status" id="sysStatus" style="border-left-color:#4ade80;">
+      <div class="loading">Systemstatus wird geladen...</div>
+    </div>
+
+    <div class="controls">
+      <button id="scanBtn" onclick="scanNetworks()">🔄 WiFi-Scan starten</button>
+      <button id="autoBtn" onclick="toggleAuto()">⏱️ Auto-Refresh: AUS</button>
+    </div>
+
+    <div class="table-container">
+      <table id="networkTable">
+        <thead>
+          <tr>
+            <th>SSID</th>
+            <th>BSSID</th>
+            <th>RSSI</th>
+            <th>Kanal</th>
+            <th>Verschlüsselt</th>
+            <th>Versteckt</th>
+          </tr>
+        </thead>
+        <tbody id="networkBody">
+          <tr>
+            <td colspan="6" class="empty">Klicke auf "WiFi-Scan starten" um Netzwerke zu finden</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="table-container">
+      <h2 style="color:#00d9ff;font-size:1.2em;margin-bottom:10px;">📡 Bluetooth LE-Umgebung</h2>
+      <div class="status-item" style="margin-bottom:10px;">
+        <span class="status-label">BLE-Scan:</span>
+        <span class="status-value" id="bleState">…</span>
+        <span class="status-label" style="margin-left:15px;">Geräte:</span>
+        <span class="status-value" id="bleCount">0</span>
+      </div>
+      <table id="bleTable">
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th>MAC</th>
+            <th>RSSI</th>
+            <th>Letzte Werbung</th>
+          </tr>
+        </thead>
+        <tbody id="bleBody">
+          <tr>
+            <td colspan="4" class="empty">Noch keine BLE-Werbung gesehen</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    let autoRefresh = false;
+    let autoTimer = null;
+
+    async function fetchStatus() {
+      try {
+        const response = await fetch('/scan');
+        const data = await response.json();
+        
+        const statusDiv = document.getElementById('status');
+        statusDiv.innerHTML = `
+          <div class="status-item">
+            <span class="status-label">WiFi verbunden:</span>
+            <span class="status-value">${data.wifi_connected ? 'Ja' : 'Nein'}</span>
+          </div>
+          <div class="status-item">
+            <span class="status-label">Station aktiv:</span>
+            <span class="status-value">${data.has_sta ? 'Ja' : 'Nein'}</span>
+          </div>
+          <div class="status-item">
+            <span class="status-label">MAC-Adresse:</span>
+            <span class="status-value">${data.mac}</span>
+          </div>
+          <div class="status-item">
+            <span class="status-label">Netzwerke gefunden:</span>
+            <span class="status-value">${data.scans ? data.scans.length : 0}</span>
+          </div>
+        `;
+
+        if (data.scans && data.scans.length > 0) {
+          renderNetworks(data.scans);
+        }
+      } catch (error) {
+        document.getElementById('status').innerHTML =
+          `<div class="error">Fehler: ${error.message}</div>`;
+      }
+      fetchBle();
+      fetchSys();
+    }
+
+    async function fetchSys() {
+      try {
+        const response = await fetch('/status');
+        const d = await response.json();
+        const up = d.uptime_s >= 3600
+          ? Math.floor(d.uptime_s/3600) + 'h ' + Math.floor((d.uptime_s%3600)/60) + 'min'
+          : Math.floor(d.uptime_s/60) + 'min ' + (d.uptime_s%60) + 's';
+        const heapKib = (d.free_heap/1024).toFixed(0);
+        const minKib = (d.min_heap/1024).toFixed(0);
+        document.getElementById('sysStatus').innerHTML = `
+          <div class="status-item"><span class="status-label">Uptime:</span> <span class="status-value">${up}</span></div>
+          <div class="status-item"><span class="status-label">Heap frei:</span> <span class="status-value">${heapKib} KiB</span> <span class="status-label">(Min ${minKib})</span></div>
+          <div class="status-item"><span class="status-label">IP:</span> <span class="status-value">${d.ip || '—'}</span></div>
+          <div class="status-item"><span class="status-label">Signal:</span> <span class="status-value">${d.wifi_connected ? d.rssi + ' dBm' : 'offline'}</span></div>
+          <div class="status-item"><span class="status-label">BLE-Geräte im Ring:</span> <span class="status-value">${d.ble_devices}</span></div>
+          <div class="status-item"><span class="status-label">Config-Hash:</span> <span class="status-value">${d.config_hash}</span></div>
+        `;
+      } catch (error) {
+        document.getElementById('sysStatus').innerHTML =
+          `<div class="error">Systemstatus: ${error.message}</div>`;
+      }
+    }
+
+    async function fetchBle() {
+      try {
+        const response = await fetch('/ble');
+        const data = await response.json();
+        const stateEl = document.getElementById('bleState');
+        if (!data.ble_enabled) {
+          stateEl.textContent = 'deaktiviert';
+          stateEl.style.color = '#f87171';
+          document.getElementById('bleCount').textContent = '0';
+          return;
+        }
+        stateEl.textContent = data.scanning ? 'läuft' : 'aus';
+        stateEl.style.color = data.scanning ? '#4ade80' : '#fbbf24';
+        renderBle(data.devices || []);
+      } catch (error) {
+        document.getElementById('bleState').textContent = 'Fehler: ' + error.message;
+      }
+    }
+
+    function renderBle(devices) {
+      const tbody = document.getElementById('bleBody');
+      document.getElementById('bleCount').textContent = devices.length;
+      tbody.innerHTML = '';
+      if (devices.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="4" class="empty">Noch keine BLE-Werbung gesehen</td></tr>';
+        return;
+      }
+      // neueste Sichtung zuerst
+      devices.sort((a, b) => a.age_s - b.age_s);
+      devices.forEach(d => {
+        const row = document.createElement('tr');
+        const rssiClass = d.rssi > -60 ? 'rssi-good' : (d.rssi > -75 ? 'rssi-ok' : 'rssi-weak');
+        const name = d.name ? escapeHtml(d.name) : '<span style="color:#888">(kein Name)</span>';
+        row.innerHTML = `
+          <td><strong>${name}</strong></td>
+          <td>${d.address}</td>
+          <td class="${rssiClass}">${d.rssi} dBm</td>
+          <td>vor ${d.age_s}s</td>
+        `;
+        tbody.appendChild(row);
+      });
+    }
+
+    function renderNetworks(scans) {
+      const tbody = document.getElementById('networkBody');
+      tbody.innerHTML = '';
+
+      scans.forEach(scan => {
+        const row = document.createElement('tr');
+        const rssiClass = scan.rssi > -60 ? 'rssi-good' : (scan.rssi > -75 ? 'rssi-ok' : 'rssi-weak');
+        const authClass = scan.auth ? 'auth-yes' : 'auth-no';
+        const hiddenClass = scan.hidden ? 'hidden-yes' : 'hidden-no';
+
+        row.innerHTML = `
+          <td><strong>${escapeHtml(scan.ssid)}</strong></td>
+          <td>${scan.bssid}</td>
+          <td class="${rssiClass}">${scan.rssi} dBm</td>
+          <td>${scan.channel}</td>
+          <td class="${authClass}">${scan.auth ? 'Ja' : 'Nein'}</td>
+          <td class="${hiddenClass}">${scan.hidden ? 'Ja' : 'Nein'}</td>
+        `;
+        tbody.appendChild(row);
+      });
+    }
+
+    function escapeHtml(text) {
+      const div = document.createElement('div');
+      div.textContent = text;
+      return div.innerHTML;
+    }
+
+    async function scanNetworks() {
+      const btn = document.getElementById('scanBtn');
+      btn.disabled = true;
+      btn.textContent = '⏳ Scan läuft...';
+
+      try {
+        const response = await fetch('/scan');
+        const data = await response.json();
+        
+        if (data.scans && data.scans.length > 0) {
+          renderNetworks(data.scans);
+          document.getElementById('status').innerHTML = `
+            <div class="status-item">
+              <span class="status-label">WiFi verbunden:</span>
+              <span class="status-value">${data.wifi_connected ? 'Ja' : 'Nein'}</span>
+            </div>
+            <div class="status-item">
+              <span class="status-label">Station aktiv:</span>
+              <span class="status-value">${data.has_sta ? 'Ja' : 'Nein'}</span>
+            </div>
+            <div class="status-item">
+              <span class="status-label">MAC-Adresse:</span>
+              <span class="status-value">${data.mac}</span>
+            </div>
+            <div class="status-item">
+              <span class="status-label">Netzwerke gefunden:</span>
+              <span class="status-value">${data.scans.length}</span>
+            </div>
+          `;
+        } else {
+          document.getElementById('networkBody').innerHTML = 
+            '<tr><td colspan="6" class="empty">Keine Netzwerke gefunden</td></tr>';
+        }
+      } catch (error) {
+        document.getElementById('status').innerHTML = 
+          `<div class="error">Fehler: ${error.message}</div>`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '🔄 WiFi-Scan starten';
+      }
+    }
+
+    function toggleAuto() {
+      autoRefresh = !autoRefresh;
+      const btn = document.getElementById('autoBtn');
+      
+      if (autoRefresh) {
+        btn.textContent = '⏱️ Auto-Refresh: AN';
+        btn.style.background = '#4ade80';
+        autoTimer = setInterval(fetchStatus, 5000);
+        fetchStatus();
+      } else {
+        btn.textContent = '⏱️ Auto-Refresh: AUS';
+        btn.style.background = '#00d9ff';
+        if (autoTimer) {
+          clearInterval(autoTimer);
+          autoTimer = null;
+        }
+      }
+    }
+
+    // Initial fetch
+    fetchStatus();
+  </script>
+</body>
+</html>
