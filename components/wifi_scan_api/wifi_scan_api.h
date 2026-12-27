@@ -80,11 +80,17 @@ class WiFiScanApiComponent : public Component, public AsyncWebHandler, public bl
   // Liefert true: alle Werbung passiert ungefiltert, der Ring wird gefüllt.
   bool parse_device(const ble_device_base::ESPBTDevice &device) override;
 
-  // Bekannte Geräte (Presence) — MACs als uint64 wie address_uint64(),
-  // gesetzt von __init__.py aus known_devices: in der YAML.
-  void add_known_mac(uint64_t mac) {
-    if (this->n_known_ < KNOWN_MAX)
-      this->known_macs_[this->n_known_++] = mac;
+  // Bekannte Geräte (Presence) — MAC als uint64 wie address_uint64() plus
+  // Klartextname, gesetzt von __init__.py aus known_devices: (YAML-Karte).
+  void add_known_device(uint64_t mac, const char *label) {
+    if (this->n_known_ >= KNOWN_MAX)
+      return;
+    auto &k = this->known_devs_[this->n_known_++];
+    k.mac = mac;
+    size_t i = 0;
+    for (; i + 1 < sizeof(k.label) && label[i] != '\0'; i++)
+      k.label[i] = label[i];
+    k.label[i] = '\0';
   }
 
   // Hub wird von __init__.py gesetzt (cg.add(var.set_hub(...))), damit
@@ -100,10 +106,11 @@ class WiFiScanApiComponent : public Component, public AsyncWebHandler, public bl
 
   ble_device_base::BLEHub *hub_{nullptr};
 
-  // Ring der letzten BLE-Sichtungen: max. 16 eindeutige MACs, ältester Platz
-  // wird verdrängt. parse_device ruft der Tracker aus seiner loop(), der
-  // HTTP-Handler läuft im App-Loop — gleicher Thread, kein Lock nötig.
-  static const size_t BLE_RING_SIZE = 16;
+  // Ring der letzten BLE-Sichtungen: max. 24 eindeutige MACs, ältester
+  // UNBEKANNTER Platz wird zuerst verdrängt (siehe parse_device). parse_device
+  // ruft der Tracker aus seiner loop(), der HTTP-Handler läuft im App-Loop —
+  // gleicher Thread, kein Lock nötig.
+  static const size_t BLE_RING_SIZE = 24;
   static const uint32_t BLE_STALE_MS = 120000;  // 2 min ohne Werbung -> verwerfen
   static const size_t KNOWN_MAX = 8;            // known_devices-Grenze der YAML
   struct BleSeen {
@@ -129,10 +136,15 @@ class WiFiScanApiComponent : public Component, public AsyncWebHandler, public bl
     uint8_t batt;           // 0xFF
     uint16_t mv;            // Batterie-/Gleichspannung in mV, 0xFFFF
     bool known;
+    char label[28];         // Klartextname (für eigene Geräte), sonst ''
   };
   BleSeen ble_ring_[BLE_RING_SIZE]{};
   size_t ble_ring_len_{0};
-  uint64_t known_macs_[KNOWN_MAX]{};
+  struct KnownDev {
+    uint64_t mac;
+    char label[28];
+  };
+  KnownDev known_devs_[KNOWN_MAX]{};
   size_t n_known_{0};
 
   // Decodierer (Service Data / Manufacturer Data), Framing aus den

@@ -1,5 +1,16 @@
 # Übergabe — ESP32 WiFi Monitor (Watch_others), 27.12.2026 ~21:20
 
+## Klarnamen + Churn-Fix (27.12. ~22:10 gemessen)
+- `known_devices:` ist jetzt eine Karte `MAC: Klartextname` (`secrets.yaml`,
+  git-ignoriert — Heimnetz-Namen/-MACs bleiben draußen). `/ble` (bei bekannten)
+  und `/presence` geben `label` aus; Seite führt Klartname fett, Werbe-Name klein.
+- **Wichtig:** die KARTE nutzt die **geworbene** MAC — bei den zwei H6008 ist
+  das cloud+1 (`CE:9F:F3`, `BD:7A:29`), sonst trifft der Abgleich nie.
+- **Churn-Fix:** Verdrängung opfert zuerst den ältesten UNBEKANNTEN Ringplatz;
+  bekannter weicht nur wenn der ganze Ring bekannt ist. Ring 16→24.
+  Bewiesen: 5 Sonden über 2,5 min, durchgehend 6/6 anwesend (Decke flackerte
+  zuvor ständig). `config_hash` bleibt gleich, Build 22:08:59.
+
 ## BLE-Ausbau: Roh-Advertising, Präsenz, Sensor-Decode (gemessen 21:18)
 - **`/ble` pro Gerät erweitert:** `kind` (bthome/xiaomi/ruuvi/victron/
   apple/google/samsung/govee), `company` (Manufacturer-CI-IDs), `svcs`
@@ -84,8 +95,8 @@
   BLE-Werbung), Ethernet (kein PHY auf esp32dev), Zigbee/Thread/LoRa (kein
   Radio). BLE-Werbung ist die einzige zuschaltbare Funkstrecke — gebaut.
 - **Noch nicht gebaut, aber möglich:** `/history` (Zeitreihe pro MAC, damit
-  der RSSI-Verlauf über den 2-min-Ring hinaus hält) — Kai wählte ihn diesmal
-  nicht. Verschlüsselte BTHome/Ruuvi-Frames brauchen Bindkey je Gerät.
+  der RSSI-Verlauf über den Ring hinaus hält) — Kai wählte ihn nicht.
+  Verschlüsselte BTHome/Ruuvi-Frames brauchen Bindkey je Gerät.
 
 ## Messwerkzeuge (im Repo)
 - UART-Capture: `.venv/bin/python` + pyserial, Port `/dev/cu.usbserial-01910418`,

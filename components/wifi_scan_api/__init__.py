@@ -18,9 +18,10 @@ CONFIG_SCHEMA = cv.Schema(
         # Eigenständige Komponente: die Instanz wird von uns selbst erzeugt
         # (to_code), nicht von einer anderen Komponente bereitgestellt.
         cv.GenerateID(CONF_WIFI_SCAN_API_ID): cv.declare_id(WiFiScanApiComponent),
-        # MACs, die als "anwesend" gemeldet werden (/presence); rotationsscheue
-        # Geräte brauchen dazu ihre feste oder zeitweilige MAC.
-        cv.Optional(CONF_KNOWN_DEVICES, default=[]): cv.ensure_list(cv.mac_address),
+        # MACs, die als "anwesend" gemeldet werden (/presence) — Karte
+        # MAC -> Klartextname; rotationsscheue Geräte brauchen ihre feste oder
+        # zeitweilige MAC (die geworbene, nicht zwingend die Cloud-ID).
+        cv.Optional(CONF_KNOWN_DEVICES, default={}): {cv.mac_address: cv.string},
     }
 ).extend(ble_device_base.BLE_DEVICE_SCHEMA)
 
@@ -41,8 +42,8 @@ async def to_code(config):
     await cg.register_component(var, config)
 
     # bekannte Geräte (Presence) — as_hex ist ein 0x…-Literal für uint64
-    for mac in config[CONF_KNOWN_DEVICES]:
-        cg.add(var.add_known_mac(mac.as_hex))
+    for mac, label in config[CONF_KNOWN_DEVICES].items():
+        cg.add(var.add_known_device(mac.as_hex, label))
 
     # BLE: als gelauschter Werbung-Listener am konfigurierten Tracker anmelden
     # (ble_device_base übernimmt Hub-Bindung und Listener-Slot-Zähler)

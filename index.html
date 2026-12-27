@@ -178,7 +178,7 @@
       <table id="presenceTable">
         <thead>
           <tr>
-            <th>Name</th>
+            <th>Gerät</th>
             <th>MAC</th>
             <th>Anwesend</th>
             <th>RSSI</th>
@@ -286,7 +286,15 @@
       devices.forEach(d => {
         const row = document.createElement('tr');
         const rssiClass = d.rssi > -60 ? 'rssi-good' : (d.rssi > -75 ? 'rssi-ok' : 'rssi-weak');
-        const name = d.name ? escapeHtml(d.name) : '<span style="color:#888">(kein Name)</span>';
+        // Klartname (known_devices) führt, Werbe-Name klein darunter
+        let nameHtml;
+        if (d.label) {
+          nameHtml = `<strong>${escapeHtml(d.label)}</strong>` +
+            (d.name && d.name !== d.label
+              ? `<div style="color:#888;font-size:.85em">${escapeHtml(d.name)}</div>` : '');
+        } else {
+          nameHtml = d.name ? escapeHtml(d.name) : '<span style="color:#888">(kein Name)</span>';
+        }
 
         // Art & Werte-Spalte
         let bits = [];
@@ -304,7 +312,7 @@
           (extra.length ? `<div style="color:#888;font-size:.85em">${extra.join(' · ')}</div>` : '');
 
         row.innerHTML = `
-          <td><strong>${name}</strong></td>
+          <td>${nameHtml}</td>
           <td>${d.address}</td>
           <td class="${rssiClass}">${d.rssi} dBm</td>
           <td>${artHtml}</td>
@@ -325,9 +333,11 @@
         tbody.innerHTML = '';
         d.devices.forEach(x => {
           const row = document.createElement('tr');
-          const nm = x.name ? escapeHtml(x.name) : '(kein Name)';
+          const label = x.label ? escapeHtml(x.label) : '(ohne Namen)';
+          const adv = (x.name && x.name !== x.label)
+            ? `<div style="color:#888;font-size:.85em">wirbt als ${escapeHtml(x.name)}</div>` : '';
           row.innerHTML = `
-            <td><strong>${nm}</strong></td>
+            <td><strong>${label}</strong>${adv}</td>
             <td>${x.address}</td>
             <td class="${x.present ? 'rssi-good' : 'rssi-weak'}">${x.present ? 'Ja' : 'Nein'}</td>
             <td>${x.present ? x.rssi + ' dBm' : '—'}</td>

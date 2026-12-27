@@ -168,10 +168,11 @@ bool WiFiScanApiComponent::parse_device(const ble_device_base::ESPBTDevice &devi
     }
   }
 
-  // known-Abgleich (uint64-Wert == MAC in Druckreihenfolge)
+  // known-Abgleich (uint64-Wert == MAC in Druckreihenfolge) + Klartextname
   for (size_t i = 0; i < this->n_known_; i++) {
-    if (this->known_macs_[i] == addr64) {
+    if (this->known_devs_[i].mac == addr64) {
       fresh.known = true;
+      memcpy(fresh.label, this->known_devs_[i].label, sizeof(fresh.label));
       break;
     }
   }
@@ -199,6 +200,8 @@ bool WiFiScanApiComponent::parse_device(const ble_device_base::ESPBTDevice &devi
       e.batt = fresh.batt;
       e.mv = fresh.mv;
       e.known = e.known || fresh.known;
+      if (fresh.label[0] != '\0')
+        memcpy(e.label, fresh.label, sizeof(e.label));
       return true;
     }
   }
@@ -208,11 +211,18 @@ bool WiFiScanApiComponent::parse_device(const ble_device_base::ESPBTDevice &devi
   if (this->ble_ring_len_ < BLE_RING_SIZE) {
     slot = this->ble_ring_len_++;
   } else {
-    slot = 0;
-    for (size_t i = 1; i < BLE_RING_SIZE; i++) {
-      if (this->ble_ring_[i].last_seen_ms < this->ble_ring_[slot].last_seen_ms)
-        slot = i;
+    // Verdrängung opfert zuerst den ältesten UNBEKANNTEN Platz — eigene (known)
+    // Geräte dürfen durch Handy-Churn nicht aus /presence flackern. Nur wenn der
+    // ganze Ring bekannt ist, weicht der älteste bekannte Platz.
+    size_t best_unknown = SIZE_MAX, best_any = 0;
+    for (size_t i = 0; i < BLE_RING_SIZE; i++) {
+      if (this->ble_ring_[i].last_seen_ms < this->ble_ring_[best_any].last_seen_ms)
+        best_any = i;
+      if (!this->ble_ring_[i].known &&
+          (best_unknown == SIZE_MAX || this->ble_ring_[i].last_seen_ms < this->ble_ring_[best_unknown].last_seen_ms))
+        best_unknown = i;
     }
+    slot = (best_unknown != SIZE_MAX) ? best_unknown : best_any;
   }
   auto &e = this->ble_ring_[slot];
   e = fresh;
@@ -408,6 +418,11 @@ void WiFiScanApiComponent::handle_ble_(AsyncWebServerRequest *request) {
     }
     if (entry.xpid != 0)
       stream->printf(",\"xpid\":\"0x%04x\"", entry.xpid);
+    if (entry.label[0] != '\0') {
+      char escaped_label[28 * JSON_ESCAPE_MAX_EXPANSION + 1];
+      json_escape_into_buffer(escaped_label, StringRef(entry.label));
+      stream->printf(",\"label\":\"%s\"", escaped_label);
+    }
     if (entry.temp_x100 != (int16_t) 0x7FFF) {
       // negatives Vorzeichen manuell (Ganzzahldivision rundet zur Null)
       if (entry.temp_x100 < 0)
@@ -443,8 +458,11 @@ void WiFiScanApiComponent::handle_presence_(AsyncWebServerRequest *request) {
     // uint64 in Druckreihenfolge → von oben nach unten extrahieren
     uint8_t raw[6];
     for (int b = 0; b < 6; b++)
-      raw[b] = (uint8_t) ((this->known_macs_[k] >> ((5 - b) * 8)) & 0xFF);
+      raw[b] = (uint8_t) ((this->known_devs_[k].mac >> ((5 - b) * 8)) & 0xFF);
     format_mac_addr_upper(raw, addr_buf);
+
+    char escaped_label[28 * JSON_ESCAPE_MAX_EXPANSION + 1];
+    json_escape_into_buffer(escaped_label, StringRef(this->known_devs_[k].label));
 
     bool present = false;
     int32_t rssi = 0;
@@ -452,7 +470,7 @@ void WiFiScanApiComponent::handle_presence_(AsyncWebServerRequest *request) {
     char name[33] = {0};
     for (size_t i = 0; i < this->ble_ring_len_; i++) {
       const auto &e = this->ble_ring_[i];
-      if (e.addr64 == this->known_macs_[k] && now - e.last_seen_ms <= BLE_STALE_MS) {
+      if (e.addr64 == this->known_devs_[k].mac && now - e.last_seen_ms <= BLE_STALE_MS) {
         present = true;
         rssi = e.rssi;
         age_s = (now - e.last_seen_ms) / 1000;
@@ -460,8 +478,8 @@ void WiFiScanApiComponent::handle_presence_(AsyncWebServerRequest *request) {
         break;
       }
     }
-    stream->printf(R"(%s{"address":"%s","name":"%s","present":%s,"rssi":%d,"age_s":%u})", k ? "," : "", addr_buf,
-                   name, present ? "true" : "false", (int) rssi, (unsigned) age_s);
+    stream->printf(R"(%s{"address":"%s","label":"%s","name":"%s","present":%s,"rssi":%d,"age_s":%u})", k ? "," : "",
+                   addr_buf, escaped_label, name, present ? "true" : "false", (int) rssi, (unsigned) age_s);
   }
 
   stream->print(ESPHOME_F("]}"));
