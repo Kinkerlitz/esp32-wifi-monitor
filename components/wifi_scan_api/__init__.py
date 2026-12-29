@@ -9,6 +9,7 @@ DEPENDENCIES = ["wifi", "web_server", "esp32_ble_tracker"]
 
 CONF_WIFI_SCAN_API_ID = "wifi_scan_api_id"
 CONF_KNOWN_DEVICES = "known_devices"
+CONF_CONNECT_PROBE = "connect_probe"
 
 wifi_scan_api_ns = cg.esphome_ns.namespace("wifi_scan_api")
 WiFiScanApiComponent = wifi_scan_api_ns.class_("WiFiScanApiComponent", cg.Component)
@@ -22,6 +23,9 @@ CONFIG_SCHEMA = cv.Schema(
         # MAC -> Klartextname; rotationsscheue Geräte brauchen ihre feste oder
         # zeitweilige MAC (die geworbene, nicht zwingend die Cloud-ID).
         cv.Optional(CONF_KNOWN_DEVICES, default={}): {cv.mac_address: cv.string},
+        # VERSUCHS-ZWEIG: echte BLE-Connect-Versuche pro Apple-Sichtung;
+        # pausiert den Scan kurz. /probe liefert die Ergebnisse je Gerät.
+        cv.Optional(CONF_CONNECT_PROBE, default=False): cv.boolean,
     }
 ).extend(ble_device_base.BLE_DEVICE_SCHEMA)
 
@@ -44,6 +48,10 @@ async def to_code(config):
     # bekannte Geräte (Presence) — as_hex ist ein 0x…-Literal für uint64
     for mac, label in config[CONF_KNOWN_DEVICES].items():
         cg.add(var.add_known_device(mac.as_hex, label))
+
+    # Versuchs-Zweig: eigener GATC-Client, in setup() registriert
+    if config[CONF_CONNECT_PROBE]:
+        cg.add(var.set_connect_probe(True))
 
     # BLE: als gelauschter Werbung-Listener am konfigurierten Tracker anmelden
     # (ble_device_base übernimmt Hub-Bindung und Listener-Slot-Zähler)

@@ -40,3 +40,8 @@ wifi_scan_api:
   # MACs für /presence (Anwesenheit), max 8 — Liste liegt in secrets.yaml
   # (Git-ignoriert, da Geräte-IDs des Heimnetzes).
   known_devices: !secret known_devices
+  # VERSUCHS-ZWEIG: echte BLE-Connect-Versuche pro Apple-Sichtung,
+  # Ergebnisse unter /probe. Pausiert den Scan für ~2–15 s je Gerät.
+  # Im Repo aus (fremde Geräte nicht ungefragt anfunken); Board durfte
+  # am 29.12. mit "true" laufen — Messung in UEBERGABE.md.
+  connect_probe: false

@@ -2,6 +2,8 @@
 #include "esphome/core/log.h"
 #include "esphome/core/application.h"
 #include "esphome/components/network/ip_address.h"
+#include <esp_gap_ble_api.h>
+#include <esp_gattc_api.h>
 #include <esp_system.h>
 #include <cstring>
 
@@ -174,6 +176,30 @@ bool WiFiScanApiComponent::parse_device(const ble_device_base::ESPBTDevice &devi
       fresh.known = true;
       memcpy(fresh.label, this->known_devs_[i].label, sizeof(fresh.label));
       break;
+    }
+  }
+
+  // VERSUCH: neue Apple-Sichtung in die Connect-Warteschlange (einmal je MAC)
+  if (this->connect_probe_ && fresh.kind == 5 && this->probe_count_ < PROBE_MAX) {
+    bool seen = false;
+    for (size_t i = 0; i < this->probe_count_; i++) {
+      uint64_t m = 0;
+      for (int b = 0; b < 6; b++)
+        m = (m << 8) | this->probe_pool_[i].bda[b];
+      if (m == addr64) {
+        seen = true;
+        break;
+      }
+    }
+    if (!seen) {
+      auto &p = this->probe_pool_[this->probe_count_++];
+      for (int b = 0; b < 6; b++)
+        p.bda[b] = (uint8_t) ((addr64 >> ((5 - b) * 8)) & 0xFF);
+      p.addr_type = (uint8_t) device.get_address_type();
+      p.state = 0;
+      p.status = 0;
+      p.started_ms = 0;
+      p.done_ms = 0;
     }
   }
 
@@ -521,6 +547,204 @@ void WiFiScanApiComponent::handle_status_(AsyncWebServerRequest *request) {
   stream->printf(R"("ble_enabled":%s,"ble_devices":%u})", this->hub_ != nullptr ? "true" : "false",
                  (unsigned) this->ble_ring_len_);
 
+  request->send(stream);
+}
+
+// --- VERSUCHS-ZWEIG: Connect-Sonde -------------------------------------------------
+// Bluedroid erlaubt nicht Scan und Connect gleichzeitig; die Maschine pausiert
+// dafür den Tracker-Scan kurz. Ereignisse laufen über esp32_ble-Callback im
+// Haupt-Loop — gleiche Hand wie loop(), kein Lock nötig.
+void WiFiScanApiComponent::loop() {
+  if (!this->connect_probe_)
+    return;
+  const uint32_t now = millis();
+
+  // GATC-App erst registrieren, wenn der BT-Stack hochgefahren ist (setup()
+  // läuft zu früh). REG_EVT setzt dann probe_gatt_if_.
+  if (!this->probe_registered_) {
+    if (esp_ble_gattc_register_callback(&WiFiScanApiComponent::probe_gattc_cb) == ESP_OK) {
+      esp_ble_gattc_app_register(PROBE_APP_ID);
+      this->probe_registered_ = true;  // REG_EVT liefert probe_gatt_if_
+    }
+  }
+
+  switch (this->probe_phase_) {
+    case 0: {  // idle: nächstes wartendes Ziel suchen
+      size_t idx = PROBE_MAX;
+      for (size_t i = 0; i < this->probe_count_; i++) {
+        if (this->probe_pool_[i].state == 0) {
+          idx = i;
+          break;
+        }
+      }
+      if (idx == PROBE_MAX)
+        return;
+      this->probe_active_idx_ = idx;
+      this->probe_pool_[idx].state = 1;
+      this->probe_pool_[idx].started_ms = now;
+      this->probe_phase_ = 1;
+      this->probe_phase_ms_ = now;
+      if (this->hub_ != nullptr && this->hub_->scan_running())
+        this->hub_->stop_scan();
+      ESP_LOGI(TAG, "probe: verbinde %02X:%02X:%02X:%02X:%02X:%02X (typ %u)", this->probe_pool_[idx].bda[0],
+               this->probe_pool_[idx].bda[1], this->probe_pool_[idx].bda[2], this->probe_pool_[idx].bda[3],
+               this->probe_pool_[idx].bda[4], this->probe_pool_[idx].bda[5], (unsigned) this->probe_pool_[idx].addr_type);
+      break;
+    }
+    case 1: {  // Scan-Pause + REG_EVT abwarten, dann GATC-open anstoßen
+      // Timeout: wenn nach 6 s kein gatt_if (REG_EVT ausblieb), nicht blockieren
+      if (now - this->probe_phase_ms_ > 6000 && this->probe_gatt_if_ == 0xFF) {
+        auto &p = this->probe_pool_[this->probe_active_idx_];
+        p.state = 5;
+        p.status = 0xEE;  // kein GATC-interface
+        p.done_ms = now;
+        this->probe_phase_ = 4;
+        this->probe_phase_ms_ = now;
+        if (this->hub_ != nullptr)
+          this->hub_->start_scan_if_idle();
+        break;
+      }
+      if (now - this->probe_phase_ms_ < 800 || this->probe_gatt_if_ == 0xFF)
+        break;
+      auto &p = this->probe_pool_[this->probe_active_idx_];
+      esp_err_t err = esp_ble_gattc_open(this->probe_gatt_if_, p.bda, (esp_ble_addr_type_t) p.addr_type, true);
+      if (err != ESP_OK) {
+        p.state = 5;
+        p.status = (uint8_t) (-err > 0xFF ? 0xFF : -err);
+        p.done_ms = now;
+        this->probe_phase_ = 4;
+        this->probe_phase_ms_ = now;
+        ESP_LOGW(TAG, "probe: gattc-open aufruf fehler %d", err);
+        if (this->hub_ != nullptr)
+          this->hub_->start_scan_if_idle();
+      } else {
+        this->probe_phase_ = 2;
+        this->probe_phase_ms_ = now;
+      }
+      break;
+    }
+    case 2: {  // auf OPEN_EVT warten oder eigenen Timeout setzen
+      auto &p = this->probe_pool_[this->probe_active_idx_];
+      if (p.state != 1) {  // Event war schneller (2/3)
+        this->probe_phase_ = (p.state == 2) ? 3 : 4;
+        this->probe_phase_ms_ = now;
+        break;
+      }
+      if (now - this->probe_phase_ms_ > PROBE_TIMEOUT_MS) {
+        p.state = 4;  // Timeout — Gerät antwortet nicht auf CONNECT_IND
+        p.done_ms = now;
+        esp_ble_gattc_cancel_open_params_t cancel = {};
+        cancel.gattc_if = this->probe_gatt_if_;
+        memcpy(cancel.remote_bda, p.bda, 6);
+        esp_ble_gattc_cancel_open(&cancel);
+        this->probe_phase_ = 4;
+        this->probe_phase_ms_ = now;
+        if (this->hub_ != nullptr)
+          this->hub_->start_scan_if_idle();
+      }
+      break;
+    }
+    case 3: {  // verbunden gewesen: Link schließen, dann Abkühlen
+      auto &p = this->probe_pool_[this->probe_active_idx_];
+      esp_ble_gattc_close(this->probe_gatt_if_, p.conn_id);
+      this->probe_phase_ = 4;
+      this->probe_phase_ms_ = now;
+      if (this->hub_ != nullptr)
+        this->hub_->start_scan_if_idle();
+      break;
+    }
+    case 4:  // Abkühlphase
+      if (now - this->probe_phase_ms_ > PROBE_COOLDOWN_MS) {
+        this->probe_phase_ = 0;
+        this->probe_active_idx_ = PROBE_MAX;
+      }
+      break;
+    default:
+      this->probe_phase_ = 0;
+      break;
+  }
+}
+
+WiFiScanApiComponent *WiFiScanApiComponent::probe_self_ = nullptr;
+
+void WiFiScanApiComponent::probe_gattc_cb(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_if,
+                                          esp_ble_gattc_cb_param_t *param) {
+  if (probe_self_ != nullptr)
+    probe_self_->probe_gattc_event(event, gattc_if, param);
+}
+
+// Läuft im BT-Task (Bluedroid-Callback), nicht im Haupt-Loop — die Maschine
+// liest die Zustandsbyte nur; für einen Versuchs-Zweig ohne Lock tragbar.
+void WiFiScanApiComponent::probe_gattc_event(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_if,
+                                             esp_ble_gattc_cb_param_t *param) {
+  if (event == ESP_GATTC_REG_EVT) {
+    if (param->reg.app_id == PROBE_APP_ID && param->reg.status == ESP_GATT_OK) {
+      this->probe_gatt_if_ = gattc_if;
+      ESP_LOGI(TAG, "probe: gatc-app %u registriert (versuchszweig)", (unsigned) PROBE_APP_ID);
+    }
+    return;
+  }
+  if (!this->connect_probe_ || this->probe_phase_ != 2)
+    return;
+  auto &p = this->probe_pool_[this->probe_active_idx_];
+  if (event == ESP_GATTC_OPEN_EVT) {
+    if (memcmp(param->open.remote_bda, p.bda, 6) != 0)
+      return;
+    if (param->open.status == ESP_GATT_OK) {
+      p.state = 2;  // ANTWORT: Link steht
+      p.status = 0;
+      p.conn_id = param->open.conn_id;
+      ESP_LOGI(TAG, "probe: %02X:%02X:%02X:%02X:%02X:%02X ANTWORTET (verbunden)", p.bda[0], p.bda[1], p.bda[2],
+               p.bda[3], p.bda[4], p.bda[5]);
+    } else {
+      p.state = 3;  // Antwort mit Ablehnung
+      p.status = (uint8_t) param->open.status;
+      ESP_LOGI(TAG, "probe: %02X:%02X:%02X:%02X:%02X:%02X abgelehnt status=0x%02X", p.bda[0], p.bda[1], p.bda[2],
+               p.bda[3], p.bda[4], p.bda[5], (unsigned) p.status);
+    }
+    p.done_ms = millis();
+  }
+}
+
+void WiFiScanApiComponent::handle_probe_(AsyncWebServerRequest *request) {
+  const uint32_t now = millis();
+  size_t answered = 0, rejected = 0, silent = 0, pending = 0;
+  for (size_t i = 0; i < this->probe_count_; i++) {
+    switch (this->probe_pool_[i].state) {
+      case 0:
+        pending++;
+        break;
+      case 1:
+        break;
+      case 2:
+        answered++;
+        break;
+      case 3:
+      case 5:
+        rejected++;
+        break;
+      default:
+        silent++;
+        break;
+    }
+  }
+
+  AsyncResponseStream *stream = request->beginResponseStream(ESPHOME_F("application/json"));
+  stream->addHeader(ESPHOME_F("cache-control"), ESPHOME_F("no-cache, no-store, must-revalidate"));
+  stream->printf(R"({"enabled":%s,"versuch":true,"antworten":%u,"abgelehnt":%u,"still":%u,"wartend":%u,"ziele":[)",
+                 this->connect_probe_ ? "true" : "false", (unsigned) answered, (unsigned) rejected,
+                 (unsigned) silent, (unsigned) pending);
+  static const char *const STATES[] = {"wartend", "laeuft", "antwortet", "abgelehnt", "timeout", "fehler"};
+  for (size_t i = 0; i < this->probe_count_; i++) {
+    const auto &p = this->probe_pool_[i];
+    char addr_buf[MAC_ADDRESS_PRETTY_BUFFER_SIZE];
+    format_mac_addr_upper(p.bda, addr_buf);
+    if (i != 0)
+      stream->print(ESPHOME_F(","));
+    stream->printf(R"({"address":"%s","state":"%s","hci":"0x%02x"})", addr_buf,
+                   STATES[p.state <= 5 ? p.state : 0], (unsigned) p.status);
+  }
+  stream->print(ESPHOME_F("]}"));
   request->send(stream);
 }
 

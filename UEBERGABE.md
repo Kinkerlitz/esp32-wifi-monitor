@@ -1,4 +1,24 @@
-# Übergabe — ESP32 WiFi Monitor (Watch_others), 27.12.2026 ~21:20
+# Übergabe — ESP32 WiFi Monitor (Watch_others), 29.12.2026 ~21:45
+
+## Versuchs-Zweig: BLE-Connect-Sonde `/probe` (gemessen 29.12.)
+- `connect_probe: true` (Default aus) — echte GATC-Connect-Versuche
+  (`esp_ble_gattc_open`) gegen jede neue Apple-Sichtung, einer nach dem
+  andern, max 12 Ziele; Scan wird je Versuch ~2–15 s pausiert und läuft
+  danach weiter (gemessen: `scanning=True` wieder, Ring füllt sich).
+- **Zwei Fallen beim Bau:** (1) IDF 6.1 hat kein `esp_ble_gap_connect` mehr —
+  der Weg ist GATC open + `ESP_GATTC_OPEN_EVT`; (2) GATC-App nicht in
+  `setup()` registrieren — BT-Stack läuft da noch nicht, REG_EVT bleibt aus,
+  Maschine blockierte mit angehaltenem Scan. Jetzt: späte Registrierung im
+  ersten erfolgreichen loop() + Phasen-Wächter.
+- **Ergebnis live (12 Apple-Sichtungen angegangen): 5 antworten** (Link
+  steht, hci=0x00), **7 bleiben still** (Timeout), 0 aktiv abgelehnt.
+  Antworter-Adressen (rotierende Zufalls-MACs) bewusst nicht notiert —
+  fremde Geräte-IDs bleiben aus dem Repo draußen. Nach dem letzten
+  Versuch: `scanning=True`, Ring 21, Heap 79 kB — kein Festhängen, kein
+  Leck. Repo-Default `connect_probe: false`.
+- Board-Historie der DHCP-Adresse: .23 (27.12.) → .15 (29.12.) — Adresse
+  driftet weiter, also stets über UART (`IP Address:` im Boot-Log) oder
+  ARP gegen die Board-MAC neu messen; konkrete IP bewusst nicht notiert.
 
 ## Klarnamen + Churn-Fix (27.12. ~22:10 gemessen)
 - `known_devices:` ist jetzt eine Karte `MAC: Klartextname` (`secrets.yaml`,

@@ -8,6 +8,8 @@
 #include "esphome/components/ble_device_base/ble_hub_impl.h"
 #include "esphome/components/web_server_base/web_server_base.h"
 #include "esphome/components/wifi/wifi_component.h"
+#include <esp_gap_ble_api.h>
+#include <esp_gattc_api.h>
 #include <esp_wifi.h>
 #include <vector>
 
@@ -46,6 +48,11 @@ class WiFiScanApiComponent : public Component, public AsyncWebHandler, public bl
     web_server_base::global_web_server_base->add_handler(this);
     // BLE-Zuhörung geschieht per codegen (ble_device_base.register_ble_device),
     // nicht hier — sonst doppelte Registrierung
+    if (this->connect_probe_) {
+      // Versuchs-Zweig: Callback/App-Registrierung erfolgt spaeter (ersten
+      // Sichtung), denn hier laeuft der BT-Stack noch nicht.
+      probe_self_ = this;
+    }
   }
 
   float get_setup_priority() const override {
@@ -57,7 +64,7 @@ class WiFiScanApiComponent : public Component, public AsyncWebHandler, public bl
     char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
     StringRef url = request->url_to(url_buf);
     return url == ESPHOME_F("/scan") || url == ESPHOME_F("/ble") || url == ESPHOME_F("/presence") ||
-           url == ESPHOME_F("/status") || url == ESPHOME_F("/");
+           url == ESPHOME_F("/status") || url == ESPHOME_F("/probe") || url == ESPHOME_F("/");
   }
 
   void handleRequest(AsyncWebServerRequest *request) override {
@@ -70,6 +77,8 @@ class WiFiScanApiComponent : public Component, public AsyncWebHandler, public bl
       this->handle_ble_(request);
     } else if (url == ESPHOME_F("/presence")) {
       this->handle_presence_(request);
+    } else if (url == ESPHOME_F("/probe")) {
+      this->handle_probe_(request);
     } else if (url == ESPHOME_F("/status")) {
       this->handle_status_(request);
     } else if (url == ESPHOME_F("/")) {
@@ -79,6 +88,14 @@ class WiFiScanApiComponent : public Component, public AsyncWebHandler, public bl
 
   // Liefert true: alle Werbung passiert ungefiltert, der Ring wird gefüllt.
   bool parse_device(const ble_device_base::ESPBTDevice &device) override;
+
+  // VERSUCHS-ZWEIG (connect_probe: in der YAML, Default aus):
+  // Verbindungsaufbau zu jedem gesehenen Apple-Gerät, einer nach dem andern;
+  // der Tracker-Scan wird dafür kurz pausiert. Ergebnis pro Gerät unter /probe.
+  // nutze den freien GATC-Callback-Platz (BLE-Stack registriert ihn nur, wenn
+  // ble_client mitbaut wird — dann würde dieser Zweig kollidieren; Versuchs-Status!)
+  void set_connect_probe(bool on) { this->connect_probe_ = on; }
+  void loop() override;
 
   // Bekannte Geräte (Presence) — MAC als uint64 wie address_uint64() plus
   // Klartextname, gesetzt von __init__.py aus known_devices: (YAML-Karte).
@@ -103,6 +120,7 @@ class WiFiScanApiComponent : public Component, public AsyncWebHandler, public bl
   void handle_ble_(AsyncWebServerRequest *request);
   void handle_status_(AsyncWebServerRequest *request);
   void handle_presence_(AsyncWebServerRequest *request);
+  void handle_probe_(AsyncWebServerRequest *request);
 
   ble_device_base::BLEHub *hub_{nullptr};
 
@@ -146,6 +164,40 @@ class WiFiScanApiComponent : public Component, public AsyncWebHandler, public bl
   };
   KnownDev known_devs_[KNOWN_MAX]{};
   size_t n_known_{0};
+
+  // --- VERSUCHS-ZWEIG: GAP-Connect pro Apple-Sichtung -----------------------
+  // Zustände pro Ziel: 0 wartend, 1 verbindung läuft, 2 ANTWORT (verbunden),
+  // 3 abgelehnt (status!=0 im Complete-Event), 4 eigener Timeout,
+  // 5 Connect-Aufruf fehlgeschlagen (busy, code in status).
+  static const size_t PROBE_MAX = 12;
+  static const uint32_t PROBE_CONNECT_MS = 12000;  // Bluedroid-Dauer je Versuch
+  static const uint32_t PROBE_TIMEOUT_MS = 15000;  // eigener Abbruch
+  static const uint32_t PROBE_COOLDOWN_MS = 3000;  // Pause zwischen Versuchen
+  struct ProbeSlot {
+    uint8_t bda[6];  // MSB-first, wie esp_bd_addr_t
+    uint8_t addr_type;
+    uint8_t state;
+    uint8_t status;  // HCI/esp_err-Code bei 3/4/5
+    uint16_t conn_id;
+    uint32_t started_ms;
+    uint32_t done_ms;
+  };
+  bool connect_probe_{false};
+  ProbeSlot probe_pool_[PROBE_MAX]{};
+  size_t probe_count_{0};
+  // Maschinenzustand: 0 idle, 1 Scan gestoppt (Warten), 2 connect läuft,
+  // 3 trenne, 4 Abkühlphase
+  uint8_t probe_phase_{0};
+  size_t probe_active_idx_{PROBE_MAX};
+  uint32_t probe_phase_ms_{0};
+  // eigener GATC-Client (nur im Versuchs-Zweig registriert)
+  static constexpr uint8_t PROBE_APP_ID = 42;
+  static WiFiScanApiComponent *probe_self_;
+  static void probe_gattc_cb(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_if,
+                             esp_ble_gattc_cb_param_t *param);
+  void probe_gattc_event(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_if, esp_ble_gattc_cb_param_t *param);
+  esp_gatt_if_t probe_gatt_if_{0xFF};
+  bool probe_registered_{false};
 
   // Decodierer (Service Data / Manufacturer Data), Framing aus den
   // ESPHome-Quellen bthome_ble.cpp / xiaomi_ble.cpp; Govee/Samsung/Apple nur
